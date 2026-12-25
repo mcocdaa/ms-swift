@@ -438,9 +438,9 @@ class VllmEngine(InferEngine):
     def _add_stop_words(self, generation_config: SamplingParams, request_config: RequestConfig) -> None:
         template_meta = self.template.template_meta
         stop_words = (request_config.stop or []) + (self.generation_config.stop or []) + template_meta.stop_words
-        generation_config.stop = self._get_stop_words(stop_words)
-        # stop parameter is not effective in v1 engine (test version: vllm 0.8.5.post)
-        generation_config.stop_token_ids = self._get_stop_token_ids(stop_words)
+        # Route special tokens and single token IDs to stop_token_ids only so vLLM's
+        # string-based stop matching does not truncate literal text/code containing them.
+        generation_config.stop, generation_config.stop_token_ids = self._split_stop_words(stop_words)
 
     @staticmethod
     def _version_ge(base_version: str):

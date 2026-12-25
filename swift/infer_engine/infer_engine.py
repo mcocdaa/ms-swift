@@ -6,7 +6,7 @@ import os
 from queue import Queue
 from threading import Lock, Thread
 from tqdm import tqdm
-from typing import Any, Dict, Iterator, List, Optional, Union
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 from swift.metrics import Metric
 from swift.model import get_ckpt_dir
@@ -60,24 +60,66 @@ class InferEngine(BaseInferEngine, ProcessorMixin):
                 stop.append(stop_word)
         return stop
 
-    def _get_stop_token_ids(self, stop_words: List[Union[str, List[int], None]]) -> List[int]:
+    def _get_special_token_ids(self) -> Set[int]:
+        tokenizer = self.tokenizer
+        special_ids: Set[int] = set()
+        for tid in getattr(tokenizer, 'all_special_ids', None) or ():
+            if isinstance(tid, int) and not isinstance(tid, bool):
+                special_ids.add(tid)
+        for tid, token in (getattr(tokenizer, 'added_tokens_decoder', None) or {}).items():
+            if isinstance(tid, int) and not isinstance(tid, bool) and getattr(token, 'special', False):
+                special_ids.add(tid)
+        eos = getattr(tokenizer, 'eos_token_id', None)
+        if isinstance(eos, int) and not isinstance(eos, bool):
+            special_ids.add(eos)
+        elif isinstance(eos, (list, tuple, set)):
+            for tid in eos:
+                if isinstance(tid, int) and not isinstance(tid, bool):
+                    special_ids.add(tid)
+        return special_ids
+
+    def _resolve_stop_token_id(self, stop_word: Union[str, List[int], int, None]) -> Optional[int]:
+        if stop_word is None or isinstance(stop_word, bool):
+            return None
+        if isinstance(stop_word, str):
+            stop_word = self.tokenizer.encode(stop_word, add_special_tokens=False)
+        if isinstance(stop_word, list):
+            if len(stop_word) != 1:
+                return None
+            stop_word = stop_word[0]
+        if isinstance(stop_word, int) and not isinstance(stop_word, bool):
+            return stop_word
+        return None
+
+    def _get_stop_token_ids(self, stop_words: List[Union[str, List[int], int, None]]) -> List[int]:
         stop_token_ids: List[int] = []
+        for stop_word in stop_words:
+            stop_token = self._resolve_stop_token_id(stop_word)
+            if stop_token is not None and stop_token not in stop_token_ids:
+                stop_token_ids.append(stop_token)
+        return stop_token_ids
+
+    def _split_stop_words(self, stop_words: List[Union[str, List[int], int, None]]) -> Tuple[List[str], List[int]]:
+        stop: List[str] = []
+        stop_token_ids: List[int] = []
+        special_token_ids = self._get_special_token_ids()
         for stop_word in stop_words:
             if stop_word is None:
                 continue
-            if isinstance(stop_word, str):
-                stop_word = self.tokenizer.encode(stop_word, add_special_tokens=False)
+            token_id = self._resolve_stop_token_id(stop_word)
+            if token_id is not None and token_id not in stop_token_ids:
+                stop_token_ids.append(token_id)
+            if token_id is not None and (isinstance(stop_word, (int, list)) or token_id in special_token_ids):
+                continue
             if isinstance(stop_word, list):
-                if len(stop_word) != 1:
-                    continue
-                else:
-                    stop_token = stop_word[0]
-            elif isinstance(stop_word, int):
-                stop_token = stop_word
-            assert isinstance(stop_token, int)
-            if stop_token not in stop_token_ids:
-                stop_token_ids.append(stop_token)
-        return stop_token_ids
+                stop_str = self.tokenizer.decode(stop_word)
+            elif isinstance(stop_word, str):
+                stop_str = stop_word
+            else:
+                continue
+            if stop_str not in stop:
+                stop.append(stop_str)
+        return stop, stop_token_ids
 
     def _get_event_loop(self) -> asyncio.AbstractEventLoop:
         """Return a long-lived event loop shared by every batch of this engine.
